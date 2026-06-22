@@ -96,6 +96,51 @@ export function parseSponsors(html: string): Sponsor[] {
 	return out;
 }
 
+// ── RSVP HTML scraper ─────────────────────────────────────────────────────────
+
+export interface RsvpRecord {
+	rsvpToken: string;
+	name: string;
+	state: "attending" | "waitlisted" | "cancelled_by_user";
+	score: number;
+	linkedinSlug: string;
+	subscriberToken: string;
+	clientToken: string;
+	firstEvent: boolean;
+}
+
+export function parseRsvpPage(html: string): { records: RsvpRecord[]; totalPages: number } {
+	const rowPattern = /<tr\b[^>]*data-rsvp-token='([^']+)'[^>]*>(.*?)(?=<tr\b|<\/tbody>)/gs;
+	const records: RsvpRecord[] = [];
+
+	for (const m of html.matchAll(rowPattern)) {
+		const [, rsvpToken, row] = m;
+		const name = row.match(/<a[^>]+\/profile\/[^'"]+['"][^>]*>([^<]+)<\/a>/)?.[1]?.trim() ?? "";
+		const rawState = row.match(/data-rsvp-state='([^']+)'/)?.[1] ?? "attending";
+		const state = (["attending", "waitlisted", "cancelled_by_user"].includes(rawState)
+			? rawState : "attending") as RsvpRecord["state"];
+		const score = parseInt(row.match(/data-score='(\d+)'/)?.[1] ?? "0", 10);
+		const linkedinSlug = row.match(/href='https:\/\/www\.linkedin\.com\/in\/([^'/?]+)/)?.[1] ?? "";
+		const subscriberToken = row.match(/data-subscriber-token='([^']+)'/)?.[1] ?? "";
+		const clientToken = row.match(/data-client-token='([^']+)'/)?.[1] ?? "";
+		const firstEvent = row.includes("1st Event");
+		records.push({ rsvpToken, name, state, score, linkedinSlug, subscriberToken, clientToken, firstEvent });
+	}
+
+	const pageNums = [...html.matchAll(/screen-rsvps\?page=(\d+)/g)].map(m => parseInt(m[1], 10));
+	const totalPages = pageNums.length > 0 ? Math.max(...pageNums) : 1;
+
+	return { records, totalPages };
+}
+
+export function parseCheckedInTokens(html: string): Set<string> {
+	const tokens = new Set<string>();
+	for (const m of html.matchAll(/<tr\b[^>]*data-rsvp-token='([^']+)'/g)) {
+		tokens.add(m[1]);
+	}
+	return tokens;
+}
+
 // ── Date helpers ──────────────────────────────────────────────────────────────
 
 const MONTH: Record<string, string> = {

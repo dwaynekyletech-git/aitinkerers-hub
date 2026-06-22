@@ -1,8 +1,8 @@
 import { Worker } from "@notionhq/workers";
 import * as Builder from "@notionhq/workers/builder";
 import * as Schema from "@notionhq/workers/schema";
-import { blogJson, blogText, toolsHtml } from "./client.js";
-import { parseCSV, parseSponsors, toISODate, monthLabelToDate, parseEventDate, isoToMonthLabel } from "./parsers.js";
+import { blogJson, blogText, toolsHtml, managementHtml } from "./client.js";
+import { parseCSV, parseSponsors, parseRsvpPage, parseCheckedInTokens, toISODate, monthLabelToDate, parseEventDate, isoToMonthLabel } from "./parsers.js";
 
 const worker = new Worker();
 export default worker;
@@ -84,6 +84,29 @@ const sponsors = worker.database("sponsors", {
 			]),
 			"Last Active": Schema.date(),
 			"Cities Count": Schema.number(),
+		},
+	},
+});
+
+const attendees = worker.database("attendees", {
+	type: "managed",
+	initialTitle: "AI Tinkerers — Attendees",
+	primaryKeyProperty: "RSVP Token",
+	schema: {
+		properties: {
+			"Name": Schema.title(),
+			"RSVP Token": Schema.richText(),
+			"Event": Schema.relation("eventsSync", { twoWay: true, relatedPropertyName: "Attendees" }),
+			"RSVP State": Schema.select([
+				{ name: "attending", color: "green" },
+				{ name: "waitlisted", color: "yellow" },
+				{ name: "cancelled_by_user", color: "red" },
+			]),
+			"Checked In": Schema.checkbox(),
+			"AI Score": Schema.number(),
+			"LinkedIn": Schema.url(),
+			"Subscriber Token": Schema.richText(),
+			"First Event": Schema.checkbox(),
 		},
 	},
 });
@@ -256,6 +279,68 @@ worker.sync("sponsorsSync", {
 					"Cities Count": Builder.number(s.citiesCount ?? 0),
 				},
 			})),
+		};
+	},
+});
+
+// ── Sync: Attendees ───────────────────────────────────────────────────────────
+// One record per RSVP (person × event). Paginates one event per execution.
+// Scrapes the management screen-rsvps page for RSVP details + checked-in status.
+
+worker.sync("attendeesSync", {
+	database: attendees,
+	mode: "replace",
+	schedule: "manual",
+	execute: async (state) => {
+		await dreamApi.wait();
+		const data = await blogJson("event_funnel_data");
+		const evts: any[] = data.event_funnel?.events ?? [];
+
+		const eventIdx = (state as any)?.eventIdx ?? 0;
+		if (eventIdx >= evts.length) return { hasMore: false, changes: [] };
+
+		const evt = evts[eventIdx];
+		const token = evt.meetup_token as string;
+		const basePath = `/meetup/manage/${token}/screen-rsvps`;
+
+		// Fetch page 1, then any additional pages
+		await dreamApi.wait();
+		const page1Html = await managementHtml(basePath);
+		const { records: allRecords, totalPages } = parseRsvpPage(page1Html);
+
+		for (let p = 2; p <= totalPages; p++) {
+			await dreamApi.wait();
+			const pageHtml = await managementHtml(`${basePath}?page=${p}`);
+			allRecords.push(...parseRsvpPage(pageHtml).records);
+		}
+
+		// Fetch checked-in set (separate filtered view)
+		await dreamApi.wait();
+		const checkedInHtml = await managementHtml(
+			`${basePath}?filter%5Brsvp_state%5D=checked_in`,
+		);
+		const checkedInTokens = parseCheckedInTokens(checkedInHtml);
+
+		const changes = allRecords.map(r => ({
+			type: "upsert" as const,
+			key: r.rsvpToken,
+			properties: {
+				"Name": Builder.title(r.name),
+				"RSVP Token": Builder.richText(r.rsvpToken),
+				"Event": [Builder.relation(token)],
+				"RSVP State": Builder.select(r.state),
+				"Checked In": Builder.checkbox(checkedInTokens.has(r.rsvpToken)),
+				"AI Score": Builder.number(r.score),
+				...(r.linkedinSlug ? { "LinkedIn": Builder.url(`https://www.linkedin.com/in/${r.linkedinSlug}`) } : {}),
+				"Subscriber Token": Builder.richText(r.subscriberToken),
+				"First Event": Builder.checkbox(r.firstEvent),
+			},
+		}));
+
+		return {
+			changes,
+			hasMore: eventIdx + 1 < evts.length,
+			nextState: { eventIdx: eventIdx + 1 },
 		};
 	},
 });

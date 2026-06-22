@@ -73,3 +73,7 @@ export async function blogText(endpoint: string, params: Record<string, string> 
 export async function toolsHtml(endpoint: string, params: Record<string, string> = {}): Promise<string> {
 	return cfFetch(toolsUrl(endpoint, params));
 }
+
+export async function managementHtml(path: string): Promise<string> {
+	return cfFetch(`https://dallas-fort-worth.aitinkerers.org${path}`);
+}
