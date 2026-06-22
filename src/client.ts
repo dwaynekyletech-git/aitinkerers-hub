@@ -1,79 +1,67 @@
 /**
- * HTTP client for DREAM.page — routes through a curl_cffi proxy so requests
- * pass Cloudflare's Chrome TLS fingerprint check. Node.js's native fetch uses
- * a different JA3 fingerprint and gets 403'd by CF Bot Management.
- *
- * When PROXY_URL is set (deployed workers), calls the proxy over HTTP.
- * Falls back to shelling out to the local Python helper for local development.
+ * Thin client for the AI Tinkerers Agents API.
+ * Base: https://aitinkerers.org/api/agents/v1
+ * Auth: AIT_API_KEY env var (Bearer token)
  */
-import { execFileSync } from "node:child_process";
-import { join } from "node:path";
 
-const BLOG_BASE  = "https://dallas-fort-worth.aitinkerers.org/blog";
-const TOOLS_BASE = "https://dallas-fort-worth.aitinkerers.org/tools";
+const API_BASE = "https://aitinkerers.org/api/agents/v1";
 
-const HELPER = join(process.cwd(), "scripts", "dreampage_fetch.py");
-
-async function cfFetch(url: string): Promise<string> {
-	const cookie = process.env.DREAMPAGE_COOKIE ?? "";
-	const csrf   = process.env.DREAMPAGE_CSRF_TOKEN ?? "";
-	const proxyUrl = process.env.PROXY_URL;
-
-	if (proxyUrl) {
-		const res = await fetch(`${proxyUrl}/fetch`, {
-			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				"Authorization": `Bearer ${process.env.PROXY_SECRET ?? ""}`,
-			},
-			body: JSON.stringify({ url, cookie, csrf }),
-		});
-		if (!res.ok) {
-			throw new Error(`DREAM.page fetch failed (HTTP ${res.status}): ${url}`);
-		}
-		return res.text();
+export async function aitApi(endpoint: string, body: Record<string, unknown> = {}): Promise<any> {
+	const key = process.env.AIT_API_KEY ?? "";
+	const res = await fetch(`${API_BASE}${endpoint}`, {
+		method: "POST",
+		headers: {
+			"Authorization": `Bearer ${key}`,
+			"Content-Type": "application/json",
+		},
+		body: JSON.stringify(body),
+	});
+	if (!res.ok) {
+		const text = await res.text().catch(() => "");
+		throw new Error(`AIT API ${endpoint} failed (HTTP ${res.status}): ${text.slice(0, 300)}`);
 	}
-
-	// Local fallback: shell out to the Python/curl_cffi helper
-	try {
-		const buf = execFileSync("python3", [HELPER, url, cookie, csrf], {
-			maxBuffer: 20 * 1024 * 1024,
-			timeout: 30_000,
-		});
-		return buf.toString("utf8");
-	} catch (err: any) {
-		const code = err.status ?? err.code ?? "?";
-		throw new Error(`DREAM.page fetch failed (HTTP ${code}): ${url}`);
-	}
+	const json = await res.json() as { ok: boolean; data: unknown; error?: { message?: string } };
+	if (!json.ok) throw new Error(`AIT API ${endpoint} error: ${json.error?.message ?? JSON.stringify(json)}`);
+	return json.data;
 }
 
-function blogUrl(endpoint: string, params: Record<string, string> = {}): string {
-	const token = process.env.DREAMPAGE_WEBLOG_TOKEN ?? "";
-	const url   = new URL(`${BLOG_BASE}/${endpoint}`);
-	url.searchParams.set("weblog_token", token);
-	for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
-	return url.toString();
+// Resolve and cache the Dallas Fort Worth weblog token.
+// Set AIT_WEBLOG_TOKEN in .env to skip the lookup.
+let _weblogToken: string | null = null;
+
+export async function getWeblogToken(): Promise<string> {
+	if (process.env.AIT_WEBLOG_TOKEN) return process.env.AIT_WEBLOG_TOKEN;
+	if (_weblogToken) return _weblogToken;
+	const data = await aitApi("/weblogs/lookup_city", { city: "Dallas Fort Worth" });
+	const matches: any[] = data?.matches ?? [];
+	const token = matches[0]?.weblog_token as string | undefined;
+	if (!token) throw new Error("Could not resolve DFW weblog token — set AIT_WEBLOG_TOKEN in .env");
+	_weblogToken = token;
+	return token;
 }
 
-function toolsUrl(endpoint: string, params: Record<string, string> = {}): string {
-	const url = new URL(`${TOOLS_BASE}/${endpoint}`);
-	for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
-	return url.toString();
+// ── Date helpers ──────────────────────────────────────────────────────────────
+
+export function toDateStr(d: Date): string {
+	return d.toISOString().slice(0, 10);
 }
 
-export async function blogJson(endpoint: string, params: Record<string, string> = {}): Promise<any> {
-	const text = await cfFetch(blogUrl(endpoint, params));
-	return JSON.parse(text);
+const MONTH_NAMES = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+const MONTH_NUM: Record<string, string> = Object.fromEntries(
+	MONTH_NAMES.map((name, i) => [name, String(i + 1).padStart(2, "0")])
+);
+
+// "2026-06-04T..." → "Jun 2026"
+export function isoToMonthLabel(iso: string): string {
+	const m = iso.match(/^(\d{4})-(\d{2})/);
+	if (!m) return "";
+	const name = MONTH_NAMES[parseInt(m[2]) - 1];
+	return name ? `${name} ${m[1]}` : "";
 }
 
-export async function blogText(endpoint: string, params: Record<string, string> = {}): Promise<string> {
-	return cfFetch(blogUrl(endpoint, params));
-}
-
-export async function toolsHtml(endpoint: string, params: Record<string, string> = {}): Promise<string> {
-	return cfFetch(toolsUrl(endpoint, params));
-}
-
-export async function managementHtml(path: string): Promise<string> {
-	return cfFetch(`https://dallas-fort-worth.aitinkerers.org${path}`);
+// "Jun 2026" → "2026-06-01"
+export function monthLabelToDate(label: string): string {
+	const m = label.trim().match(/^(\w{3})\s+(\d{4})$/);
+	if (m && MONTH_NUM[m[1]]) return `${m[2]}-${MONTH_NUM[m[1]]}-01`;
+	return "";
 }

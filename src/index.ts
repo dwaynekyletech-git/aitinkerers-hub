@@ -1,32 +1,15 @@
 import { Worker } from "@notionhq/workers";
 import * as Builder from "@notionhq/workers/builder";
 import * as Schema from "@notionhq/workers/schema";
-import { blogJson, blogText, toolsHtml, managementHtml } from "./client.js";
-import { parseCSV, parseSponsors, parseRsvpPage, parseCheckedInTokens, toISODate, monthLabelToDate, parseEventDate, isoToMonthLabel } from "./parsers.js";
+import { aitApi, getWeblogToken, toDateStr, isoToMonthLabel } from "./client.js";
 
 const worker = new Worker();
 export default worker;
 
-// Rate-limit all outbound DREAM.page calls to 5 req/s
-const dreamApi = worker.pacer("dreamApi", { allowedRequests: 5, intervalMs: 1000 });
+// 15 req/min — safe floor for city_owner tier (lowest limit is 20 rpm on analytics endpoints)
+const aitPacer = worker.pacer("aitApi", { allowedRequests: 15, intervalMs: 60_000 });
 
-// ── Databases ─────────────────────────────────────────────────────────────────
-
-const subscribers = worker.database("subscribers", {
-	type: "managed",
-	initialTitle: "AI Tinkerers — Subscribers",
-	primaryKeyProperty: "Subscriber Token",
-	schema: {
-		properties: {
-			"Name": Schema.title(),
-			"Subscriber Token": Schema.richText(),
-			"Joined": Schema.date(),
-			"LinkedIn": Schema.url(),
-			"Twitter": Schema.richText(),
-			"GitHub": Schema.url(),
-		},
-	},
-});
+// ── Databases ──────────────────────────────────────────────────────────────────
 
 const events = worker.database("events", {
 	type: "managed",
@@ -38,12 +21,19 @@ const events = worker.database("events", {
 			"Event Token": Schema.richText(),
 			"Date": Schema.date(),
 			"RSVPs": Schema.number(),
-			"Check-ins": Schema.number(),
+			"Attending": Schema.number(),
+			"Waitlisted": Schema.number(),
+			"Cancelled": Schema.number(),
+			"Capacity": Schema.number(),
 			"Show Rate %": Schema.number(),
+			"Page Views": Schema.number(),
+			"URL": Schema.url(),
+			"Month": Schema.relation("monthlyMetricsSync", { twoWay: true, relatedPropertyName: "Events" }),
+			// Legacy columns from DREAM.page scraper — kept for schema compatibility
+			"Check-ins": Schema.number(),
 			"New Subscribers": Schema.number(),
 			"Email Opens": Schema.number(),
 			"Email Clicks": Schema.number(),
-			"Month": Schema.relation("monthlyMetricsSync", { twoWay: true, relatedPropertyName: "Events" }),
 		},
 	},
 });
@@ -58,6 +48,7 @@ const monthlyMetrics = worker.database("monthlyMetrics", {
 			"Sort Month": Schema.date(),
 			"Total Subscribers": Schema.number(),
 			"New Subscribers": Schema.number(),
+			// Legacy columns — kept for schema compatibility, not populated by new API
 			"Unsubscribes": Schema.number(),
 			"Net Growth": Schema.number(),
 			"Emails Sent": Schema.number(),
@@ -76,12 +67,18 @@ const sponsors = worker.database("sponsors", {
 		properties: {
 			"Name": Schema.title(),
 			"Sponsor Key": Schema.richText(),
+			"Website": Schema.url(),
+			// Type must remain select — can't change property type on an existing database
 			"Type": Schema.select([
 				{ name: "Venue", color: "blue" },
 				{ name: "Vendor", color: "green" },
 				{ name: "Investor", color: "yellow" },
 				{ name: "Partner", color: "purple" },
 			]),
+			"City": Schema.richText(),
+			"Events Sponsored": Schema.number(),
+			"Profile": Schema.richText(),
+			// Legacy columns — kept for schema compatibility
 			"Last Active": Schema.date(),
 			"Cities Count": Schema.number(),
 		},
@@ -96,85 +93,76 @@ const attendees = worker.database("attendees", {
 		properties: {
 			"Name": Schema.title(),
 			"RSVP Token": Schema.richText(),
-			"Event": Schema.relation("eventsSync", { twoWay: true, relatedPropertyName: "Attendees" }),
+			"Event": Schema.relation("eventsSync"),
 			"RSVP State": Schema.select([
 				{ name: "attending", color: "green" },
 				{ name: "waitlisted", color: "yellow" },
 				{ name: "cancelled_by_user", color: "red" },
+				{ name: "checked_in", color: "blue" },
+				{ name: "no_show", color: "gray" },
+				{ name: "denied", color: "orange" },
 			]),
-			"Checked In": Schema.checkbox(),
+			"Speaker Status": Schema.select([
+				{ name: "main_stage", color: "blue" },
+				{ name: "approved", color: "green" },
+				{ name: "submitted", color: "yellow" },
+				{ name: "not_approved", color: "red" },
+			]),
 			"AI Score": Schema.number(),
 			"LinkedIn": Schema.url(),
+			// Legacy columns — kept for schema compatibility
+			"Checked In": Schema.checkbox(),
 			"Subscriber Token": Schema.richText(),
 			"First Event": Schema.checkbox(),
 		},
 	},
 });
 
-// ── Sync: Subscribers ─────────────────────────────────────────────────────────
-// Full replace daily — export_subscribers returns a CSV with all 250+ subscribers.
-
-worker.sync("subscribersSync", {
-	database: subscribers,
-	mode: "replace",
-	schedule: "manual",
-	execute: async () => {
-		await dreamApi.wait();
-		const csv = await blogText("export_subscribers");
-		const rows = parseCSV(csv);
-
-		return {
-			hasMore: false,
-			changes: rows.map(row => {
-				const name = [row["First Name"], row["Last Name"]].filter(Boolean).join(" ") || "Anonymous";
-				return {
-					type: "upsert" as const,
-					key: row["Token"],
-					properties: {
-						"Name": Builder.title(name),
-						"Subscriber Token": Builder.richText(row["Token"] ?? ""),
-						"Joined": Builder.date(toISODate(row["Created At"])),
-						"LinkedIn": Builder.url(row["LinkedIn"] || ""),
-						"Twitter": Builder.richText(row["Twitter"] || ""),
-						"GitHub": Builder.url(row["Github"] || ""),
-					},
-				};
-			}),
-		};
-	},
-});
-
 // ── Sync: Events ──────────────────────────────────────────────────────────────
-// Full replace daily — event_funnel_data returns all events with full funnel stats.
+// meetup_performance_get returns up to 200 events with RSVP counts + page-view
+// traffic in a single call — replaces event_funnel_data + HTML scraping.
 
 worker.sync("eventsSync", {
 	database: events,
 	mode: "replace",
-	schedule: "manual",
+	schedule: "1d",
 	execute: async () => {
-		await dreamApi.wait();
-		const data = await blogJson("event_funnel_data");
-		const evts: any[] = data.event_funnel?.events ?? [];
+		await aitPacer.wait();
+		const weblogToken = await getWeblogToken();
+		await aitPacer.wait();
+		const today = toDateStr(new Date());
+		const data = await aitApi("/meetups/performance", {
+			weblog_token: weblogToken,
+			date_from: "2020-01-01",
+			date_to: today,
+			limit: 200,
+		});
+		const evts: any[] = data?.events ?? [];
 
 		return {
 			hasMore: false,
 			changes: evts.map(e => {
-				const showRate = e.rsvps > 0 ? Math.round((e.check_ins / e.rsvps) * 100) : 0;
-				const eventMonth = isoToMonthLabel(parseEventDate(e.date));
+				// `completed` = checked-in attendance; fall back to `attending` for upcoming events
+				const attending = e.rsvps?.completed ?? e.rsvps?.attending ?? 0;
+				const registered = e.rsvps?.registered ?? 0;
+				const showRate = registered > 0 ? Math.round((attending / registered) * 100) : 0;
+				const monthLabel = isoToMonthLabel(e.starts_at ?? "");
 				return {
 					type: "upsert" as const,
 					key: e.meetup_token,
 					properties: {
-						"Name": Builder.title(e.title),
-						"Event Token": Builder.richText(e.meetup_token),
-						"Date": Builder.date(parseEventDate(e.date)),
-						"RSVPs": Builder.number(e.rsvps ?? 0),
-						"Check-ins": Builder.number(e.check_ins ?? 0),
+						"Name": Builder.title(e.event_name ?? ""),
+						"Event Token": Builder.richText(e.meetup_token ?? ""),
+						"Date": Builder.date(e.starts_at ? e.starts_at.slice(0, 10) : ""),
+						"RSVPs": Builder.number(registered),
+						"Attending": Builder.number(attending),
+						"Waitlisted": Builder.number(e.rsvps?.waitlisted ?? 0),
+						"Cancelled": Builder.number(e.rsvps?.cancelled ?? 0),
+						"Capacity": Builder.number(e.rsvps?.capacity ?? 0),
 						"Show Rate %": Builder.number(showRate),
-						"New Subscribers": Builder.number(e.new_subscribers ?? 0),
-						"Email Opens": Builder.number(e.opens ?? 0),
-						"Email Clicks": Builder.number(e.clicks ?? 0),
-						...(eventMonth ? { "Month": [Builder.relation(eventMonth)] } : {}),
+						"Page Views": Builder.number(e.traffic?.page_views ?? 0),
+						"URL": Builder.url(e.event_url ?? ""),
+						...(monthLabel ? { "Month": [Builder.relation(monthLabel)] } : {}),
 					},
 				};
 			}),
@@ -183,63 +171,44 @@ worker.sync("eventsSync", {
 });
 
 // ── Sync: Monthly Metrics ─────────────────────────────────────────────────────
-// Merges subscriber_growth_data + email_performance_data into one row per month.
+// subscriber_growth_stats returns monthly buckets with `label: "YYYY-MM"` and
+// `subscribers` (total count). New Subscribers is computed as delta from prior month.
 
 worker.sync("monthlyMetricsSync", {
 	database: monthlyMetrics,
 	mode: "replace",
 	schedule: "manual",
 	execute: async () => {
-		await dreamApi.wait();
-		const growth = await blogJson("subscriber_growth_data", { months: "14" });
-		await dreamApi.wait();
-		const emailData = await blogJson("email_performance_data");
+		await aitPacer.wait();
+		const weblogToken = await getWeblogToken();
+		const twoYearsAgo = toDateStr(new Date(Date.now() - 730 * 24 * 60 * 60 * 1000));
+		const today = toDateStr(new Date());
 
-		const netGrowth = growth.monthly_net_growth ?? {};
-		const momentum: { labels: string[]; rolling_net_growth: number[] } = growth.momentum ?? {};
-		const emailPerf = emailData.email_performance ?? {};
-
-		// Index email data by month label
-		const emailByMonth = new Map<string, { sent: number; open_rate: number | null; click_rate: number | null }>();
-		(emailPerf.labels ?? [] as string[]).forEach((label: string, i: number) => {
-			emailByMonth.set(label, {
-				sent: emailPerf.sent?.[i] ?? 0,
-				open_rate: emailPerf.open_rate?.[i] ?? null,
-				click_rate: emailPerf.click_rate?.[i] ?? null,
-			});
+		await aitPacer.wait();
+		const growthData = await aitApi("/subscribers/growth_stats", {
+			weblog_token: weblogToken,
+			date_from: twoYearsAgo,
+			date_to: today,
+			bucket: "month",
 		});
 
-		// Index total subscribers by month label
-		const totalByMonth = new Map<string, number>();
-		(growth.labels ?? [] as string[]).forEach((label: string, i: number) => {
-			totalByMonth.set(label, growth.subscribers?.[i] ?? 0);
-		});
+		const subSeries: any[] = growthData?.series ?? [];
 
-		// Index 3-month rolling growth by label
-		const momentumByMonth = new Map<string, number>();
-		(momentum.labels ?? []).forEach((label: string, i: number) => {
-			momentumByMonth.set(label, momentum.rolling_net_growth?.[i] ?? 0);
-		});
-
-		const labels: string[] = netGrowth.labels ?? [];
 		return {
 			hasMore: false,
-			changes: labels.map((label: string, i: number) => {
-				const em = emailByMonth.get(label) ?? { sent: 0, open_rate: null, click_rate: null };
+			changes: subSeries.map((month: any, idx: number) => {
+				// API label is "YYYY-MM" — convert to "Mon YYYY" for human-readable key
+				const label = isoToMonthLabel(month.label ?? "");
+				const total = month.subscribers ?? 0;
+				const prev = idx > 0 ? (subSeries[idx - 1]?.subscribers ?? 0) : total;
 				return {
 					type: "upsert" as const,
 					key: label,
 					properties: {
 						"Month": Builder.title(label),
-						"Sort Month": Builder.date(monthLabelToDate(label)),
-						"Total Subscribers": Builder.number(totalByMonth.get(label) ?? 0),
-						"New Subscribers": Builder.number(netGrowth.new_subscribers?.[i] ?? 0),
-						"Unsubscribes": Builder.number(netGrowth.unsubscribes?.[i] ?? 0),
-						"Net Growth": Builder.number(netGrowth.net_growth?.[i] ?? 0),
-						"Emails Sent": Builder.number(em.sent),
-						"Open Rate %": Builder.number(em.open_rate ?? 0),
-						"Click Rate %": Builder.number(em.click_rate ?? 0),
-						"Rolling 3-Month Growth": Builder.number(momentumByMonth.get(label) ?? 0),
+						"Sort Month": Builder.date(month.label ? `${month.label}-01` : ""),
+						"Total Subscribers": Builder.number(total),
+						"New Subscribers": Builder.number(total - prev),
 					},
 				};
 			}),
@@ -248,35 +217,41 @@ worker.sync("monthlyMetricsSync", {
 });
 
 // ── Sync: Sponsors ────────────────────────────────────────────────────────────
-// Scrapes the HTML sponsor directory, deduplicates by normalized name slug.
+// sponsor_search requires a non-empty `query` and caps at 25 results per call.
+// We run multiple broad queries and deduplicate by sponsor_token to maximize
+// coverage of DFW sponsors without a dedicated list-all endpoint.
 
 worker.sync("sponsorsSync", {
 	database: sponsors,
 	mode: "replace",
 	schedule: "manual",
 	execute: async () => {
-		await dreamApi.wait();
-		const html = await toolsHtml("sponsors", { city: "Dallas Fort Worth" });
-		const parsed = parseSponsors(html);
-
-		// Deduplicate: first occurrence of each normalized key wins
-		const seen = new Map<string, typeof parsed[0]>();
-		for (const s of parsed) {
-			const key = s.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
-			if (!seen.has(key)) seen.set(key, s);
+		const seen = new Map<string, any>();
+		for (const query of ["a", "e", "the", "tech", "ai", "group", "co", "s"]) {
+			await aitPacer.wait();
+			const data = await aitApi("/sponsors/search", {
+				city: "Dallas Fort Worth",
+				query,
+				limit: 25,
+			});
+			for (const s of data?.matches ?? []) {
+				if (s.sponsor_token && !seen.has(s.sponsor_token)) seen.set(s.sponsor_token, s);
+			}
 		}
 
 		return {
 			hasMore: false,
-			changes: Array.from(seen.entries()).map(([key, s]) => ({
+			changes: Array.from(seen.values()).map(s => ({
 				type: "upsert" as const,
-				key,
+				key: s.sponsor_token as string,
 				properties: {
-					"Name": Builder.title(s.name),
-					"Sponsor Key": Builder.richText(key),
-					"Type": Builder.select(s.type ?? "Vendor"),
-					...(s.lastSeen ? { "Last Active": Builder.date(monthLabelToDate(s.lastSeen)) } : {}),
-					"Cities Count": Builder.number(s.citiesCount ?? 0),
+					"Name": Builder.title(s.name ?? ""),
+					"Sponsor Key": Builder.richText(s.sponsor_token ?? ""),
+					// Capitalize to match existing select options (e.g. "vendor" → "Vendor")
+					"Type": Builder.select(s.primary_tag ? s.primary_tag.charAt(0).toUpperCase() + s.primary_tag.slice(1) : ""),
+					"City": Builder.richText((s.cities as string[] | undefined)?.[0] ?? ""),
+					"Events Sponsored": Builder.number(s.total_events_sponsored ?? 0),
+					"Profile": Builder.richText(s.short_profile ?? ""),
 				},
 			})),
 		};
@@ -284,63 +259,74 @@ worker.sync("sponsorsSync", {
 });
 
 // ── Sync: Attendees ───────────────────────────────────────────────────────────
-// One record per RSVP (person × event). Paginates one event per execution.
-// Scrapes the management screen-rsvps page for RSVP details + checked-in status.
+// Paginates via offset across all events. Each execution fetches one 25-record
+// page for the current event; when a page returns <25 records the event is
+// exhausted and we advance to the next one.
+// State shape: { eventTokens: string[], eventIdx: number, offset: number }
 
 worker.sync("attendeesSync", {
 	database: attendees,
 	mode: "replace",
 	schedule: "manual",
-	execute: async (state) => {
-		await dreamApi.wait();
-		const data = await blogJson("event_funnel_data");
-		const evts: any[] = data.event_funnel?.events ?? [];
+	execute: async (st: any) => {
+		await aitPacer.wait();
+		const weblogToken = await getWeblogToken();
 
-		const eventIdx = (state as any)?.eventIdx ?? 0;
-		if (eventIdx >= evts.length) return { hasMore: false, changes: [] };
-
-		const evt = evts[eventIdx];
-		const token = evt.meetup_token as string;
-		const basePath = `/meetup/manage/${token}/screen-rsvps`;
-
-		// Fetch page 1, then any additional pages
-		await dreamApi.wait();
-		const page1Html = await managementHtml(basePath);
-		const { records: allRecords, totalPages } = parseRsvpPage(page1Html);
-
-		for (let p = 2; p <= totalPages; p++) {
-			await dreamApi.wait();
-			const pageHtml = await managementHtml(`${basePath}?page=${p}`);
-			allRecords.push(...parseRsvpPage(pageHtml).records);
+		// First execution: load all event tokens.
+		if (!st?.eventTokens) {
+			await aitPacer.wait();
+			const perf = await aitApi("/meetups/performance", {
+				weblog_token: weblogToken,
+				date_from: "2020-01-01",
+				date_to: toDateStr(new Date()),
+				limit: 200,
+			});
+			const tokens: string[] = (perf?.events ?? []).map((e: any) => e.meetup_token as string);
+			return {
+				hasMore: tokens.length > 0,
+				changes: [],
+				nextState: { eventTokens: tokens, eventIdx: 0, offset: 0 },
+			};
 		}
 
-		// Fetch checked-in set (separate filtered view)
-		await dreamApi.wait();
-		const checkedInHtml = await managementHtml(
-			`${basePath}?filter%5Brsvp_state%5D=checked_in`,
-		);
-		const checkedInTokens = parseCheckedInTokens(checkedInHtml);
+		const tokens: string[] = st.eventTokens;
+		const eventIdx: number = st.eventIdx ?? 0;
+		const offset: number = st.offset ?? 0;
 
-		const changes = allRecords.map(r => ({
-			type: "upsert" as const,
-			key: r.rsvpToken,
-			properties: {
-				"Name": Builder.title(r.name),
-				"RSVP Token": Builder.richText(r.rsvpToken),
-				"Event": [Builder.relation(token)],
-				"RSVP State": Builder.select(r.state),
-				"Checked In": Builder.checkbox(checkedInTokens.has(r.rsvpToken)),
-				"AI Score": Builder.number(r.score),
-				...(r.linkedinSlug ? { "LinkedIn": Builder.url(`https://www.linkedin.com/in/${r.linkedinSlug}`) } : {}),
-				"Subscriber Token": Builder.richText(r.subscriberToken),
-				"First Event": Builder.checkbox(r.firstEvent),
-			},
-		}));
+		if (eventIdx >= tokens.length) return { hasMore: false, changes: [] };
+
+		const meetupToken = tokens[eventIdx];
+
+		await aitPacer.wait();
+		const data = await aitApi("/rsvps/search", { meetup_token: meetupToken, limit: 25, offset });
+		const results: any[] = data?.results ?? [];
+
+		// A page with fewer than 25 records means this event is exhausted.
+		const lastPageForEvent = results.length < 25;
+		const nextEventIdx = lastPageForEvent ? eventIdx + 1 : eventIdx;
+		const nextOffset = lastPageForEvent ? 0 : offset + 25;
+		const hasMore = !lastPageForEvent || nextEventIdx < tokens.length;
 
 		return {
-			changes,
-			hasMore: eventIdx + 1 < evts.length,
-			nextState: { eventIdx: eventIdx + 1 },
+			hasMore,
+			nextState: hasMore ? { eventTokens: tokens, eventIdx: nextEventIdx, offset: nextOffset } : undefined,
+			changes: results.map(r => {
+				const rsvpToken = r.rsvp?.rsvp_token ?? "";
+				const speakerStatus = r.rsvp?.speaker_status;
+				return {
+					type: "upsert" as const,
+					key: rsvpToken,
+					properties: {
+						"Name": Builder.title(r.client?.name ?? ""),
+						"RSVP Token": Builder.richText(rsvpToken),
+						"Event": [Builder.relation(meetupToken)],
+						"RSVP State": Builder.select(r.rsvp?.state ?? "attending"),
+						...(speakerStatus && speakerStatus !== "none" ? { "Speaker Status": Builder.select(speakerStatus) } : {}),
+						"AI Score": Builder.number(r.client?.meetup_score ?? 0),
+					},
+				};
+			}),
 		};
 	},
 });
+
